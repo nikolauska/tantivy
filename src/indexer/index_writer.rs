@@ -35,10 +35,6 @@ pub const MEMORY_BUDGET_NUM_BYTES_MAX: usize = u32::MAX as usize - MARGIN_IN_BYT
 // We impose the number of index writer threads to be at most this.
 pub const MAX_NUM_THREAD: usize = 8;
 
-// Add document will block if the number of docs waiting in the queue to be indexed
-// reaches `PIPELINE_MAX_SIZE_IN_DOCS`
-const PIPELINE_MAX_SIZE_IN_DOCS: usize = 10_000;
-
 fn error_in_index_worker_thread(context: &str) -> TantivyError {
     TantivyError::ErrorInThread(format!(
         "{context}. A worker thread encountered an error (io::Error most likely) or panicked."
@@ -57,6 +53,11 @@ pub struct IndexWriterOptions {
     #[builder(default = 1)]
     /// The number of indexer worker threads to use.
     num_worker_threads: usize,
+    #[builder(default = 10_000)]
+    /// Maximum number of pending batches in the indexing queue. Each call to
+    /// `add_document` queues one document and `run` queues all its adds together.
+    /// Bulk importers can lower this limit to bound memory with large batches.
+    indexing_queue_capacity: usize,
     #[builder(default = 4)]
     /// Defines the number of merger threads to use.
     num_merge_threads: usize,
@@ -310,7 +311,7 @@ impl<D: Document> IndexWriter<D> {
         }
 
         let (document_sender, document_receiver) =
-            crossbeam_channel::bounded(PIPELINE_MAX_SIZE_IN_DOCS);
+            crossbeam_channel::bounded(options.indexing_queue_capacity);
 
         let delete_queue = DeleteQueue::default();
 
@@ -558,7 +559,7 @@ impl<D: Document> IndexWriter<D> {
     /// Returns the former segment_ready channel.
     fn recreate_document_channel(&mut self) {
         let (document_sender, document_receiver) =
-            crossbeam_channel::bounded(PIPELINE_MAX_SIZE_IN_DOCS);
+            crossbeam_channel::bounded(self.options.indexing_queue_capacity);
         self.operation_sender = document_sender;
         self.index_writer_status = IndexWriterStatus::from(document_receiver);
     }
@@ -2847,6 +2848,30 @@ mod tests {
             .add_document(doc!(field=>json!({"\u{0000}\u{0000}".to_string(): "A"})))
             .unwrap();
         index_writer.commit().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn test_indexing_queue_capacity_survives_commit() -> crate::Result<()> {
+        let mut schema = Schema::builder();
+        let field = schema.add_bool_field("example", STORED);
+        let index = Index::create_in_ram(schema.build());
+        for (options, expected) in [
+            (IndexWriterOptions::builder().build(), 10_000),
+            (
+                IndexWriterOptions::builder()
+                    .indexing_queue_capacity(2)
+                    .build(),
+                2,
+            ),
+        ] {
+            let mut writer = index.writer_with_options::<TantivyDocument>(options)?;
+            assert_eq!(writer.operation_sender.capacity(), Some(expected));
+            writer.add_document(doc!(field => true))?;
+            writer.commit()?;
+            assert_eq!(writer.operation_sender.capacity(), Some(expected));
+            writer.wait_merging_threads()?;
+        }
         Ok(())
     }
 
